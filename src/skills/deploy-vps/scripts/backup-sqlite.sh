@@ -1,46 +1,50 @@
 #!/usr/bin/env bash
-# Phase 5 — SQLite backup template
-# EDIT the variables below for the target VPS, then deploy as /opt/scripts/backup.sh
+# SQLite snapshot template: online copy + integrity check + locked R2 copy. Never deletes remote history.
 set -euo pipefail
+umask 077
 
 # === EDIT THESE ===
-DB_PATH="/opt/apps/myapp/data/app.db"             # SQLite database path
+DB_PATH="/opt/apps/myapp/data/app.db"
 SVC="myapp"
 R2_BUCKET="myapp-backups"
 R2_PREFIX="sqlite"
-RETAIN_DAYS=30
+LOCAL_RETAIN_DAYS=14
 # ==================
 
+RCLONE_CONFIG=/root/.config/rclone/rclone.conf
 BACKUP_DIR="/var/backups/${SVC}/sqlite"
-DATE=$(date +%F)
-DUMP="${BACKUP_DIR}/${SVC}-${DATE}.db.gz"
-TMP="${BACKUP_DIR}/${SVC}-${DATE}.db.tmp"
+STAMP=$(date -u +%Y-%m-%dT%H%M%SZ)
+DUMP="${BACKUP_DIR}/${SVC}-${STAMP}.db.gz"
+TMP="${BACKUP_DIR}/${SVC}-${STAMP}.db.tmp"
+REMOTE_DIR="r2:${R2_BUCKET}/${R2_PREFIX}"
+BASE=$(basename "$DUMP")
+
+exec 9>"/run/lock/${SVC}-sqlite-backup.lock"
+flock -n 9 || { echo "$(date -Iseconds) BACKUP FAIL: another run is active" >&2; exit 1; }
+[ -f "$DB_PATH" ] || { echo "$(date -Iseconds) BACKUP FAIL: database missing" >&2; exit 1; }
+[ -f "$RCLONE_CONFIG" ] || { echo "$(date -Iseconds) BACKUP FAIL: missing $RCLONE_CONFIG" >&2; exit 1; }
+command -v rclone >/dev/null || { echo "$(date -Iseconds) BACKUP FAIL: rclone missing" >&2; exit 1; }
 
 mkdir -p "$BACKUP_DIR"
-
-# 1) Online backup via SQLite .backup (safe with live DB)
+trap 'rm -f "$TMP"' EXIT
 sqlite3 "$DB_PATH" ".backup '$TMP'"
+sqlite3 "$TMP" 'PRAGMA integrity_check;' | grep -qx 'ok' || {
+  echo "$(date -Iseconds) BACKUP FAIL: SQLite integrity check failed" >&2
+  exit 1
+}
+gzip -9 < "$TMP" > "$DUMP"
+rm -f "$TMP"
 
-# 2) Sanity-check the backup
-sqlite3 "$TMP" "PRAGMA integrity_check;" | grep -q "^ok$" || {
-  echo "$(date -Iseconds) BACKUP FAIL: integrity_check did not return 'ok'" >&2
-  rm -f "$TMP"
+rclone copyto "$DUMP" "${REMOTE_DIR}/${BASE}" --s3-no-check-bucket --quiet
+rclone lsf "$REMOTE_DIR" --files-only --s3-no-check-bucket | grep -Fxq "$BASE" || {
+  echo "$(date -Iseconds) BACKUP FAIL: remote object verification failed" >&2
   exit 1
 }
 
-# 3) Compress
-gzip -9 < "$TMP" > "$DUMP"
-rm -f "$TMP"
+install -d -m 0700 /var/lib/vps-security
+printf '%s %s\n' "$(date -Iseconds)" "${REMOTE_DIR}/${BASE}" > "/var/lib/vps-security/last-offsite-backup-${SVC}"
+chmod 0600 "/var/lib/vps-security/last-offsite-backup-${SVC}"
+
+find "$BACKUP_DIR" -type f -name "${SVC}-*.db.gz" -mtime "+${LOCAL_RETAIN_DAYS}" -delete
 SIZE=$(du -h "$DUMP" | awk '{print $1}')
-
-# 4) Upload to R2
-if [ -f /root/.config/rclone/rclone.conf ]; then
-  rclone copy "$DUMP" "r2:${R2_BUCKET}/${R2_PREFIX}/" --s3-no-check-bucket --quiet
-  rclone delete "r2:${R2_BUCKET}/${R2_PREFIX}/" --min-age "${RETAIN_DAYS}d" --s3-no-check-bucket --quiet 2>/dev/null || true
-fi
-
-# 5) Prune local
-find "$BACKUP_DIR" -name "${SVC}-*.db.gz" -mtime +${RETAIN_DAYS} -delete
-
-# 6) Log
-echo "$(date -Iseconds) backup OK: $DUMP ($SIZE)"
+echo "$(date -Iseconds) backup OK: $BASE ($SIZE), integrity and remote object verified"

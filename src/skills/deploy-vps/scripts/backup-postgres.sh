@@ -1,42 +1,47 @@
 #!/usr/bin/env bash
-# Phase 5 — Postgres backup template
-# EDIT the variables below for the target VPS, then deploy as /opt/scripts/backup.sh
+# PostgreSQL snapshot template: unique local object + locked R2 copy. Never deletes remote history.
 set -euo pipefail
+umask 077
 
 # === EDIT THESE ===
-DB="garage_prod"                                  # postgres database name
-SVC="vip-garage"                                   # used in backup dir + log + R2 prefix
-R2_BUCKET="vipgarage-backups"                     # R2 bucket name (create first via CF dashboard)
-R2_PREFIX="postgres"                              # subdirectory inside the bucket
-RETAIN_DAYS=30                                    # local + R2 retention
+DB="app_prod"
+SVC="myapp"
+R2_BUCKET="myapp-backups"
+R2_PREFIX="postgres"
+LOCAL_RETAIN_DAYS=14
 # ==================
 
+RCLONE_CONFIG=/root/.config/rclone/rclone.conf
 BACKUP_DIR="/var/backups/${SVC}/postgres"
-DATE=$(date +%F)
-DUMP="${BACKUP_DIR}/${DB}-${DATE}.dump.gz"
+STAMP=$(date -u +%Y-%m-%dT%H%M%SZ)
+DUMP="${BACKUP_DIR}/${DB}-${STAMP}.dump.gz"
+REMOTE_DIR="r2:${R2_BUCKET}/${R2_PREFIX}"
+BASE=$(basename "$DUMP")
+
+exec 9>"/run/lock/${SVC}-postgres-backup.lock"
+flock -n 9 || { echo "$(date -Iseconds) BACKUP FAIL: another run is active" >&2; exit 1; }
+[ -f "$RCLONE_CONFIG" ] || { echo "$(date -Iseconds) BACKUP FAIL: missing $RCLONE_CONFIG" >&2; exit 1; }
+command -v rclone >/dev/null || { echo "$(date -Iseconds) BACKUP FAIL: rclone missing" >&2; exit 1; }
 
 mkdir -p "$BACKUP_DIR"
-
-# 1) Dump + compress
 sudo -u postgres pg_dump -Fc "$DB" | gzip -9 > "$DUMP"
-SIZE=$(du -h "$DUMP" | awk '{print $1}')
 
-# 2) Sanity-check the dump (must list at least one TOC entry)
-ENTRIES=$(gunzip -c "$DUMP" | pg_restore --list 2>/dev/null | grep -cv "^;")
+ENTRIES=$(gunzip -c "$DUMP" | pg_restore --list 2>/dev/null | grep -cv '^;')
 if [ "$ENTRIES" -lt 1 ]; then
-  echo "$(date -Iseconds) BACKUP FAIL: $DUMP has no TOC entries" >&2
+  echo "$(date -Iseconds) BACKUP FAIL: archive has no table-of-contents entries" >&2
   exit 1
 fi
 
-# 3) Upload to R2 (uncomment after rclone configured + bucket created)
-if [ -f /root/.config/rclone/rclone.conf ]; then
-  rclone copy "$DUMP" "r2:${R2_BUCKET}/${R2_PREFIX}/" --s3-no-check-bucket --quiet
-  # Prune R2 too (keep last RETAIN_DAYS days)
-  rclone delete "r2:${R2_BUCKET}/${R2_PREFIX}/" --min-age "${RETAIN_DAYS}d" --s3-no-check-bucket --quiet 2>/dev/null || true
-fi
+rclone copyto "$DUMP" "${REMOTE_DIR}/${BASE}" --s3-no-check-bucket --quiet
+rclone lsf "$REMOTE_DIR" --files-only --s3-no-check-bucket | grep -Fxq "$BASE" || {
+  echo "$(date -Iseconds) BACKUP FAIL: remote object verification failed" >&2
+  exit 1
+}
 
-# 4) Prune local
-find "$BACKUP_DIR" -name "${DB}-*.dump.gz" -mtime +${RETAIN_DAYS} -delete
+install -d -m 0700 /var/lib/vps-security
+printf '%s %s\n' "$(date -Iseconds)" "${REMOTE_DIR}/${BASE}" > "/var/lib/vps-security/last-offsite-backup-${SVC}"
+chmod 0600 "/var/lib/vps-security/last-offsite-backup-${SVC}"
 
-# 5) Log
-echo "$(date -Iseconds) backup OK: $DUMP ($SIZE, $ENTRIES entries)"
+find "$BACKUP_DIR" -type f -name "${DB}-*.dump.gz" -mtime "+${LOCAL_RETAIN_DAYS}" -delete
+SIZE=$(du -h "$DUMP" | awk '{print $1}')
+echo "$(date -Iseconds) backup OK: $BASE ($SIZE, $ENTRIES entries), remote verified"
