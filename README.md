@@ -1,6 +1,6 @@
 # arra-oracle-skills-cli
 
-61 skills for AI coding agents. Give your AI persistent memory, session awareness, and collaborative tools.
+62 skills for AI coding agents. Give your AI persistent memory, session awareness, and collaborative tools.
 
 ## Install
 
@@ -80,24 +80,25 @@ npx arra-oracle-skills@26.4.18-alpha.22 install -g -y --agent claude-code codex 
 | 41 | **release** | skill | 'Automated release flow |
 | 42 | **resonance** | skill | Capture a resonance moment |
 | 43 | **rrr-lite** | skill | Quick session retrospective |
-| 44 | **skills-list** | skill | 'List all Oracle skills |
-| 45 | **speak** | skill | 'Text-to-speech using edge-tts neural voices |
-| 46 | **standup** | skill | Daily standup check |
-| 47 | **talk-to** | skill | Talk to another Oracle agent |
-| 48 | **team-agents** | skill | Spin up coordinated agent teams for any task |
-| 49 | **trace** | skill | Find projects, code |
-| 50 | **vault** | skill | Connect external knowledge bases (Obsidian |
-| 51 | **warp** | skill | 'Teleport to a remote oracle node |
-| 52 | **watch** | skill | 'Extract YouTube video transcripts |
-| 53 | **what-we-done** | skill | 'Facts-only progress report |
-| 54 | **whats-next** | skill | 'Smart action suggestions |
-| 55 | **where-we-are** | skill | Session awareness |
-| 56 | **who-are-you** | skill | Know ourselves |
-| 57 | **work-with** | skill | 'Persistent cross-oracle collaboration |
-| 58 | **workon** | skill | 'Work on a GitHub issue |
-| 59 | **worktree** | skill | 'Work in an isolated git worktree |
-| 60 | **wormhole** | skill | 'Federated query proxy |
-| 61 | **xray** | skill | X-ray deep scan |
+| 44 | **security-audit** | skill | Run evidence-based, read-only security |
+| 45 | **skills-list** | skill | 'List all Oracle skills |
+| 46 | **speak** | skill | 'Text-to-speech using edge-tts neural voices |
+| 47 | **standup** | skill | Daily standup check |
+| 48 | **talk-to** | skill | Talk to another Oracle agent |
+| 49 | **team-agents** | skill | Spin up coordinated agent teams for any task |
+| 50 | **trace** | skill | Find projects, code |
+| 51 | **vault** | skill | Connect external knowledge bases (Obsidian |
+| 52 | **warp** | skill | 'Teleport to a remote oracle node |
+| 53 | **watch** | skill | 'Extract YouTube video transcripts |
+| 54 | **what-we-done** | skill | 'Facts-only progress report |
+| 55 | **whats-next** | skill | 'Smart action suggestions |
+| 56 | **where-we-are** | skill | Session awareness |
+| 57 | **who-are-you** | skill | Know ourselves |
+| 58 | **work-with** | skill | 'Persistent cross-oracle collaboration |
+| 59 | **workon** | skill | 'Work on a GitHub issue |
+| 60 | **worktree** | skill | 'Work in an isolated git worktree |
+| 61 | **wormhole** | skill | 'Federated query proxy |
+| 62 | **xray** | skill | X-ray deep scan |
 
 <!-- skills:end -->
 
@@ -109,8 +110,8 @@ npx arra-oracle-skills@26.4.18-alpha.22 install -g -y --agent claude-code codex 
 |---------|-------|--------|
 | **minimal** | 7 | `about-oracle`, `forward-lite`, `go`, `oracle-soul-sync-update`, `recap-lite`, `rrr-lite`, `trace` |
 | **standard** | 13 | `awaken`, `bampenpien`, `bud`, `dig`, `forward`, `go`, `learn`, `recap`, `rrr`, `talk-to`, `team-agents`, `trace`, `xray` |
-| **full** | 61 | all |
-| **lab** | 61 | all |
+| **full** | 62 | all |
+| **lab** | 62 | all |
 
 Switch anytime: `/go standard`, `/go full`, `/go lab`
 

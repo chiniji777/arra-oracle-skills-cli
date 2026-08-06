@@ -1,0 +1,4 @@
+interface:
+  display_name: "Security Audit"
+  short_description: "Daily repo, cloud, VPS, and backup audit"
+  default_prompt: "Use $security-audit to run today’s read-only security review and prioritize new findings."
