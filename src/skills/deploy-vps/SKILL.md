@@ -1,292 +1,211 @@
 ---
 name: deploy-vps
-description: One-stop best-practice playbook for provisioning a new Linux VPS — covers hardening (SSH/UFW/fail2ban/auditd/clamav/rkhunter/aide/auto-upgrades), Tailscale management plane, Cloudflare tunnel, Ira monitor key, MANDATORY backup setup with restore test, and post-deploy verification. Use when standing up a new VPS, auditing an existing VPS, or onboarding a server before deploying any service. Replaces ad-hoc steps with an ordered, idempotent flow.
+description: Provision, harden, audit, and release a Linux VPS with private administration, least-privilege services, locked-down secrets and databases, HTTPS, application authorization checks, durable rate limits, supply-chain checks, remote detection, and immutable offsite backups with a restore drill. Use when creating a VPS, onboarding or auditing an existing server, deploying a service, reviewing ransomware resilience, or running an authorized non-destructive security test.
 ---
 
-# deploy-vps — best-practice VPS provisioning playbook
+# deploy-vps — secure VPS provisioning and release gates
 
-> **Hard rule from Nut**: ห้าม deploy app บน VPS ใหม่ก่อนทำ Phase 1 + 2 + 5 ครบ (harden + tunnel + backup). Backup is **part of deploy**, not a follow-up.
+> **Hard rule from พี่นัท**: do not expose an application until the host, backup, and application gates all pass. A local backup, a root-run service, or “the firewall is active” is not enough.
 
-## Phase order (do not skip)
+## Safety contract
 
-| # | Phase | What it does | Time |
-|---|-------|--------------|------|
-| 0 | Sanity | iptables INPUT not policy DROP, port 22 reachable | 1 min |
-| 1 | Harden | SSH/UFW/fail2ban/auditd/clamav/rkhunter/aide/auto-upgrades | 5 min |
-| 2 | Tunnel | Tailscale + (optional) Cloudflare tunnel | 3 min |
-| 3 | Monitor | Add Ira pubkey + whitelist Ira IP in fail2ban | 1 min |
-| 4 | Verify | Reconnect on second terminal, ufw + iptables sanity | 2 min |
-| 5 | **Backup** | Set up automated backup → R2 + verified restore test | 5 min |
-| 6 | Notify | Tell Ira + Telegram | 1 min |
+- Write a preflight record before changing SSH, firewall, storage, DNS, or service units: current state, exact verification command, rollback command, and an open recovery session.
+- Keep one tested SSH session open until a second session succeeds through the final management path.
+- Never run brute force, destructive payloads, customer-data extraction, malware, denial-of-service load, or persistence tests without explicit authorization for that exact action.
+- Audit existing production systems read-only first. Verify state after every mutation; never retry a possibly successful action blindly.
+- Do not print or copy secret values. Record paths, ownership, mode, and rotation state only.
 
-Total ~20 min for a fresh VPS to "ready to deploy".
+## Phase order
 
----
+| # | Phase | Completion sensor |
+|---|---|---|
+| 0 | Preflight and recovery | provider console/snapshot available, second SSH shell open, state captured |
+| 1 | Host hardening | `harden.sh` completes and SSH reconnects |
+| 2 | Private management plane | Tailscale works and public SSH rule is removed |
+| 3 | Monitoring and evidence | named admin/monitor access works, persistent and remote evidence configured |
+| 4 | Immutable offsite backup | unique snapshots upload, bucket lock exists, isolated restore succeeds |
+| 5 | Application security gate | service, secrets, proxy, auth matrix, dependencies, and safe probes pass |
+| 6 | Final deterministic verify | `verify.sh` and, when an app exists, `verify-app.sh` exit 0 |
+| 7 | Inventory and notification | evidence paths, exceptions, restore date, and owner are recorded |
 
-## Phase 0 — Sanity (BEFORE running any harden script)
+No “done” report is allowed before Phases 0–6 pass or an explicit risk exception names an owner and expiry date.
+
+## Phase 0 — Preflight and recovery
+
+Before changing the VPS:
+
+1. Confirm provider console access and create a provider snapshot when the operation is not trivially reversible.
+2. Record `ss -tulpn`, `ufw status verbose`, `sshd -T`, `systemctl --failed`, disk usage, mounted filesystems, current admin keys count, and active application units.
+3. Open a second SSH shell and keep the first shell untouched as the recovery path.
+4. Confirm the intended public services and deny every other inbound port at both provider firewall and host firewall where supported.
+5. Decide the rollback for SSH, UFW, Tailscale, Nginx, database, and every service unit before editing them.
+
+If the image arrived with an empty `INPUT DROP` policy and SSH is unreachable, use the provider console to restore only loopback, established traffic, and the current SSH port temporarily. Do not flush an existing production firewall.
+
+## Phase 1 — Host hardening
+
+Copy `scripts/harden.sh` to the VPS and run it as root. It creates a named `ops` administrator by copying the already-authorized bootstrap keys; override with `ADMIN_USER=<name>`.
 
 ```bash
-# On new VPS as root via default port 22:
-iptables -L INPUT -n -v | head -3
-# If you see "policy DROP 0 packets" + no rules = Vultr/provider sometimes ships VMs broken.
-# Quick fix BEFORE harden script:
-iptables -P INPUT ACCEPT
-iptables -A INPUT -i lo -j ACCEPT
-iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ADMIN_USER=ops bash /root/harden.sh
 ```
 
-Bootstrap your SSH key first:
-```bash
-mkdir -p ~/.ssh && chmod 700 ~/.ssh
-echo "<YOUR_PUBKEY>" >> ~/.ssh/authorized_keys
-chmod 600 ~/.ssh/authorized_keys
-```
+The script must leave these controls in place:
 
----
+- SSH key-only on 2222, forwarding disabled, low retry count, and temporary root key access only until Phase 2 succeeds.
+- UFW default-deny inbound/routed, with public SSH allowed only during the cutover.
+- fail2ban sshd + recidive, unattended security updates, auditd, AIDE, rkhunter, ClamAV, hardened sysctls, persistent journal, and loopback-only Postfix.
+- A named administrator with auditable sudo access; applications must never run as this account or root.
 
-## Phase 1 — Harden (one-shot script)
-
-Save `scripts/harden.sh` from this skill to `/root/harden.sh` on the VPS, then run:
+Immediately test from another shell:
 
 ```bash
-bash /root/harden.sh
+ssh -p 2222 ops@<PUBLIC_IP>
+sudo -n true
 ```
 
-The script:
-- Sets SSH to port **2222**, key-only, MaxAuthTries 3, AllowUsers root
-- Installs **UFW** (deny incoming, allow outgoing, allow 2222/tcp + tailscale0)
-- Installs **fail2ban** with sshd jail + recidive (1-week ban for repeat offenders)
-- Enables **unattended-upgrades** (auto security patches)
-- Installs **clamav + rkhunter + aide + auditd** with weekly scan cron
-- Whitelists Ira VPS IP (139.180.144.120) in fail2ban from day-zero (prevents race-condition lockout)
+If either command fails, keep the original session open and restore the SSH drop-in from its `.pre-iris` backup before reloading SSH.
 
-**STOP** after the script. Do these BEFORE closing the SSH session:
-1. Open a **second terminal** and `ssh -p 2222 root@<IP>` — confirm reconnect works
-2. Verify UFW allows 2222: `iptables -L INPUT -n | grep -E "policy|2222"`
+## Phase 2 — Private management plane
 
----
-
-## Phase 2 — Tunnel (Tailscale + optional Cloudflare)
-
-### Tailscale (mandatory — used as management plane)
+Install Tailscale and test SSH over the private address before closing public SSH:
 
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh
-tailscale up --ssh
-ufw allow in on tailscale0
+tailscale up
+ufw allow in on tailscale0 to any port 2222 proto tcp comment 'SSH via Tailscale'
+tailscale ip -4
 ```
 
-After Tailscale joins:
-- Get the Tailscale IP: `tailscale ip -4`
-- Add to local `~/.ssh/config` on Nut's Mac:
-  ```
-  Host <name>
-    HostName <100.x.x.x>
-    User root
-    Port 2222
-    IdentityFile ~/.ssh/<key>
-    IdentitiesOnly yes
-  ```
-
-### Cloudflare tunnel (optional — for web services)
-
-If the VPS will serve web traffic, prefer **Cloudflare tunnel** over public 80/443 (smaller attack surface, free DDoS protection, no firewall rules for ports 80/443).
-
-See `reference_cloudflare_api.md` for the API token. Quick steps:
+From a separate workstation shell:
 
 ```bash
-# Install
-curl -L --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-dpkg -i cloudflared.deb
-
-# Create tunnel via API or `cloudflared tunnel create <name>`
-# Save credentials JSON to /etc/cloudflared/<TUNNEL_ID>.json
-# Write /etc/cloudflared/config.yml:
-cat > /etc/cloudflared/config.yml <<'EOF'
-tunnel: <TUNNEL_ID>
-credentials-file: /etc/cloudflared/<TUNNEL_ID>.json
-ingress:
-  - hostname: yourapp.example.com
-    service: http://localhost:3000
-  - service: http_status:404
-EOF
-
-# Install as systemd
-cloudflared service install
-systemctl enable --now cloudflared
-
-# Add DNS CNAME pointing to <TUNNEL_ID>.cfargotunnel.com (proxied=true)
+ssh -p 2222 ops@<TAILSCALE_IP>
 ```
 
-**Gotcha**: cloudflared systemd unit must be `Type=simple`, not `Type=notify` (cloudflared doesn't implement notify protocol). Also, if v4 outbound is broken, set `edge-ip-version: "6"` (string, not int) in config.yml.
-
----
-
-## Phase 3 — Monitor (Ira pubkey)
-
-REQUIRED for every VPS so Ira's `vps-status.sh` cron (10:00/15:00/22:00) can SSH in and report status.
+Only after that succeeds:
 
 ```bash
-# On the Mac (or wherever you have ssh access to Ira):
-IRA_KEY=$(ssh ira 'cat ~/.ssh/id_ed25519.pub')
-echo "$IRA_KEY"   # verify it ends with "root@ira"
-
-# On the new VPS:
-echo "<paste IRA_KEY>" >> ~/.ssh/authorized_keys
+ufw --force delete allow 2222/tcp
+sed -i 's/^PermitRootLogin .*/PermitRootLogin no/; s/^AllowUsers .*/AllowUsers ops/' /etc/ssh/sshd_config.d/99-iris-hardening.conf
+sshd -t && systemctl reload ssh
 ```
 
-Whitelist Ira's public IP in fail2ban (the `harden.sh` script already does this; if you ran a non-default version, do it manually):
+Replace `ops` with the selected admin name. Verify the private session again. A public SSH exception needs a documented reason, source-IP restriction at both firewalls, owner, and expiry date.
+
+For public web services, prefer a Cloudflare tunnel to a loopback application port. If direct 80/443 is required, expose only Nginx/Caddy; never expose the application or database listener directly.
+
+## Phase 3 — Monitoring and evidence
+
+- Add Ira’s monitoring key to the named admin account, not root. Validate the complete fingerprint against the trusted inventory; a key comment is not identity proof.
+- Keep journald persistent with bounded disk use. Forward auth, audit, firewall, backup, and application security events to a separate system or upload them frequently to a locked backup prefix.
+- Alert on failed services, disk pressure, pending reboot, repeated bans, backup failure, stale restore drill, AIDE changes, malware/rootkit findings, and certificate expiry.
+- Never whitelist a broad third-party network in fail2ban. Add only an explicitly verified management source when public SSH has an approved exception.
+
+## Phase 4 — Immutable offsite backup
+
+Read the ransomware section in `references/security-baseline.md` before configuring backup.
+
+1. Create a dedicated R2 bucket and a bucket-scoped object token. Keep the token that can change bucket configuration off the VPS.
+2. Add an R2 bucket-lock rule before the first production backup. Use at least 30 days for normal systems and a longer period where recovery requirements demand it.
+3. Store unique timestamped objects. Never use `rclone sync`, overwrite a daily key, or run remote deletion from the production VPS.
+4. Run the appropriate backup template. Missing R2 configuration or failed remote verification must make the job fail.
+5. Restore the database and files into an isolated location, validate application-level data, and record the date in `/var/lib/vps-security/last-restore-test`.
+6. Add a provider snapshot/backup as a second layer when available; it does not replace the locked offsite copy.
+
+Example lock command from a trusted workstation, never with a bucket-management token stored on the VPS:
 
 ```bash
-sed -i 's|^ignoreip = .*|ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 139.180.144.120|' /etc/fail2ban/jail.local
-systemctl restart fail2ban
+npx wrangler r2 bucket lock add <bucket> production-retention --retention-days 30
 ```
 
----
+Verify the rule is listed and confirm a disposable uploaded object cannot be overwritten or deleted while locked.
 
-## Phase 4 — Verify
-
-Run `scripts/verify.sh` from this skill to confirm everything:
+After the external lock check and isolated restore succeed, create sanitized verification markers on the VPS:
 
 ```bash
-bash /root/verify.sh
+install -d -m 0700 /var/lib/vps-security
+date -Iseconds > /var/lib/vps-security/bucket-lock-verified
+date -Iseconds > /var/lib/vps-security/last-restore-test
+chmod 0600 /var/lib/vps-security/bucket-lock-verified /var/lib/vps-security/last-restore-test
 ```
 
-Must pass all 8 checks:
-1. SSH on port 2222 only
-2. UFW active, default deny incoming
-3. fail2ban running, sshd jail enabled
-4. unattended-upgrades active
-5. clamav-freshclam active
-6. auditd active
-7. Tailscale connected
-8. iptables INPUT has explicit ACCEPT for 2222
+## Phase 5 — Application security release gate
 
-If any fails, fix before Phase 5.
+Read `references/security-baseline.md` completely whenever installing, exposing, or auditing an application. It defines the mandatory threat model and pass/fail evidence.
 
----
+At minimum:
 
-## Phase 5 — Backup (MANDATORY before "done")
+- Run the service as a dedicated unprivileged account with a hardened systemd unit and explicit writable paths.
+- Keep secret files at 0600/0640 outside the web root; rotate any secret that was world-readable or committed.
+- Bind the application and database to loopback/private interfaces only. Enforce HTTPS redirect, modern TLS, security headers, body limits, and trusted proxy handling.
+- Default-deny routes. Inventory every public route, verify object-level authorization for every client-supplied ID, keep GET side-effect-free, and protect uploads/images.
+- Use durable account + network rate limits, bounded sessions, revocation on password/role changes, signed/replay-resistant webhooks, and CSRF protection where applicable.
+- Deploy from a clean committed lockfile, production-only dependencies, supported patched versions, and a passing high-severity dependency scan.
+- Run non-destructive external probes for ports, HTTP redirect, headers, sensitive files, source maps, CORS, TRACE, unauthenticated access, object-ID substitution, and invalid webhook signatures. Use synthetic records only.
 
-> **Hard rule**: A VPS is not "deployed" until backup runs + restore test passes. See `feedback_vps_deploy_backup_mandatory.md`.
-
-### 5a. Install rclone
+Then run:
 
 ```bash
-curl https://rclone.org/install.sh | bash
+SERVICE_UNIT=<unit> SERVICE_DIR=<dir> APP_PORT=<port> PUBLIC_URL=https://<host> \
+  bash scripts/verify-app.sh
 ```
 
-### 5b. Generate R2 credentials (manual — needs CF dashboard)
+The script covers runtime controls. Manual authorization/threat-model evidence remains mandatory because host scanners cannot prove business authorization.
 
-In Cloudflare dashboard (account that owns the data):
-1. R2 → Create bucket: `<vps-name>-backups` (e.g., `vipgarage-backups`)
-2. R2 → Manage API tokens → Create token:
-   - Permission: **Object Read & Write**
-   - Scope: that bucket only
-   - Save Access Key ID + Secret Access Key
+## Phase 6 — Final deterministic verification
 
-### 5c. Configure rclone on the VPS
+Run on the VPS:
 
 ```bash
-mkdir -p /root/.config/rclone
-cat > /root/.config/rclone/rclone.conf <<EOF
-[r2]
-type = s3
-provider = Cloudflare
-access_key_id = <ACCESS_KEY>
-secret_access_key = <SECRET_KEY>
-endpoint = https://<CF_ACCOUNT_ID>.r2.cloudflarestorage.com
-no_check_bucket = true
-acl = private
-EOF
-chmod 600 /root/.config/rclone/rclone.conf
+bash scripts/verify.sh
+bash scripts/audit.sh > /var/log/vps-security-audit-$(date +%F).log
 ```
 
-> **rclone gotcha**: always `no_check_bucket = true` (or `--s3-no-check-bucket` flag) — rclone v1.60+ does a bucket-level PUT on every upload otherwise. See `feedback_rclone_s3_no_check_bucket.md`.
+`verify.sh` must exit 0. Warnings need a named, dated exception; failures block deployment. From a separate machine, confirm only approved ports respond—local `ss` and UFW output cannot prove the provider edge is closed.
 
-### 5d. Pick the right backup script template
+For an application, run `verify-app.sh` again after deployment and after every proxy, auth, dependency, database, or service-unit change. Add service-specific health, smoke, and regression sensors under the application repo’s `scripts/verify/` directory.
 
-Use one of `scripts/backup-postgres.sh`, `scripts/backup-sqlite.sh`, or `scripts/backup-files.sh` from this skill, edit the variables at top, then deploy:
+## Phase 7 — Inventory and notification
+
+Record without secrets:
+
+- provider/region, public and Tailscale addresses, approved public ports, admin and service-account names;
+- firewall owner, certificate renewal sensor, log destination, backup bucket/prefix, lock duration, last successful backup, and last restore drill;
+- deployed commit/lockfile hash, dependency scan date, application verification evidence, exceptions, owners, and expiry dates.
+
+Update `reference_vps_inventory.md`, notify Ira, and report completion to พี่นัท only after command output proves the gates passed.
+
+## Auditing an existing VPS
+
+Start read-only:
 
 ```bash
-cp scripts/backup-postgres.sh /opt/scripts/backup.sh
-chmod +x /opt/scripts/backup.sh
-mkdir -p /var/backups/<service-name>
-/opt/scripts/backup.sh   # run once
+ssh <vps> 'bash -s' < scripts/audit.sh
 ```
 
-### 5e. Verify with restore test
-
-For Postgres:
-```bash
-DUMP=$(ls -t /var/backups/<svc>/*.dump.gz | head -1)
-gunzip -c "$DUMP" | pg_restore --list | head -20   # must show table list
-```
-
-For SQLite:
-```bash
-DUMP=$(ls -t /var/backups/<svc>/*.db.gz | head -1)
-gunzip -c "$DUMP" | sqlite3 :memory: ".tables"   # must list tables
-```
-
-### 5f. Install daily cron
-
-```bash
-(crontab -l 2>/dev/null; echo "0 4 * * * /opt/scripts/backup.sh >> /var/log/<svc>-backup.log 2>&1") | crontab -
-crontab -l | grep backup
-```
-
-### 5g. Verify R2 upload after first run
-
-```bash
-rclone ls r2:<bucket>/ | tail -5
-```
-
----
-
-## Phase 6 — Notify
-
-```bash
-# On the Mac:
-maw hey ira "From: iris-oracle | RE: New VPS | DONE: <name> hardened+monitored+backed-up — IP=<v4> port=2222 hostname=<...> tailscale=<100.x.x.x> backup=r2:<bucket>"
-```
-
-Send Telegram notification with status + URL to Nut.
-
-Update `reference_vps_inventory.md` with the new VPS row.
-
----
-
-## When auditing existing VPS (instead of fresh deploy)
-
-```bash
-bash scripts/audit.sh   # read-only — runs all checks, prints what's missing
-```
-
-Then for each missing piece, jump to that phase above.
-
----
+Compare the output with `references/security-baseline.md`. Do not apply `harden.sh` blindly to production: plan each mutation, rollback, maintenance window, and session-preservation step. Safe penetration testing requires explicit authorization and synthetic data.
 
 ## Files in this skill
 
 | File | Purpose |
-|------|---------|
-| `SKILL.md` | This playbook |
-| `scripts/harden.sh` | Phase 1 — full hardening one-shot |
-| `scripts/audit.sh` | Read-only audit of an existing VPS |
-| `scripts/verify.sh` | Phase 4 — confirms hardening complete |
-| `scripts/backup-postgres.sh` | Postgres pg_dump → R2 daily |
-| `scripts/backup-sqlite.sh` | SQLite .backup → R2 daily |
-| `scripts/backup-files.sh` | rsync/rclone files → R2 daily |
-
----
+|---|---|
+| `SKILL.md` | ordered provisioning and release gates |
+| `references/security-baseline.md` | full host, application, backup, and safe-test requirements |
+| `scripts/harden.sh` | idempotent new-host baseline |
+| `scripts/audit.sh` | read-only host and exposure inventory |
+| `scripts/verify.sh` | deterministic host/backup gate |
+| `scripts/verify-app.sh` | deterministic application runtime gate |
+| `scripts/backup-postgres.sh` | unique PostgreSQL snapshot to locked R2 |
+| `scripts/backup-sqlite.sh` | unique SQLite snapshot to locked R2 |
+| `scripts/backup-files.sh` | unique file archive to locked R2 |
 
 ## Related memory
 
-- `reference_vps_hardening_checklist.md` — canonical hardening reference (synced with `scripts/harden.sh`)
+- `project_pasutara_security_audit_2026_08_07.md` — failure modes that expanded this gate
+- `reference_vps_hardening_checklist.md` — fleet hardening reference
 - `feedback_vps_deploy_backup_mandatory.md` — backup-before-done rule
-- `feedback_vps_provision_must_harden.md` — harden-first rule (vip-garage XMRig incident)
-- `feedback_rclone_s3_no_check_bucket.md` — rclone R2 gotcha
-- `reference_ira_vps_deployment_pattern.md` — service deployment pattern (after Phase 1-6 done)
-- `reference_cloudflare_api.md` — CF tunnel + DNS token
-- `reference_vps_inventory.md` — current state of every VPS Iris manages
+- `feedback_vps_provision_must_harden.md` — harden-first rule
+- `feedback_rclone_s3_no_check_bucket.md` — R2 client requirement
+- `reference_ira_vps_deployment_pattern.md` — service deployment pattern after all gates pass
+- `reference_vps_inventory.md` — managed VPS inventory
